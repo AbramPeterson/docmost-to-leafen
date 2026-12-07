@@ -1,0 +1,1751 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Docmost → Leafen — Local Converter</title>
+<style>body{font:16px/1.55 system-ui,sans-serif;background:#15181e;color:#e8ecf4;max-width:800px;margin:50px auto;padding:0 24px}h1{font-size:30px}p{color:#bcc6d8}section{background:#202631;border:1px solid #384252;border-radius:12px;padding:24px;margin:24px 0}input[type=file]{display:block;margin:18px 0;max-width:100%}button,.download{font:inherit;background:#87e5ba;color:#12241b;border:0;border-radius:7px;padding:12px 18px;cursor:pointer;text-decoration:none;display:inline-block;margin-top:16px}button:disabled{opacity:.5}label{display:block}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#15181e;padding:16px;font-size:13px}li{margin:8px 0}small{color:#a8b6c9}#status{min-height:28px}</style>
+<h1>Docmost → Leafen</h1>
+<p>Convert a Docmost Markdown space export into a native Leafen archive. Everything runs in this browser. Your notes stay on this computer.</p>
+<section><h2>1. Choose your export</h2>
+<p>In Docmost, export a space as <strong>Markdown</strong> with <strong>Include attachments</strong> enabled. Keep the ZIP intact.</p>
+<input id="zip" type="file" accept=".zip,application/zip">
+<label><input id="icons" type="checkbox" checked> Give pages containing subpages a 📁 icon</label>
+<button id="convert">Convert locally</button><p id="status" role="status" aria-live="polite"></p></section>
+<section id="result" hidden><h2>2. Download and import</h2>
+<a class="download" id="download">Download Leafen archive</a>
+<p>In Leafen, open <strong>Settings → Workspace → Import → Leafen</strong> and choose the downloaded ZIP. Review the import prompts. An existing workspace may open a migration flow; an empty workspace accepts an archive directly.</p>
+<p>Check a few nested notes, images and code blocks before removing any earlier import.</p>
+<details><summary>Local conversion report</summary><pre id="report"></pre></details></section>
+<section><h2>What carries over</h2><ul><li>One page per note, the Docmost parent hierarchy, sibling order and timestamps.</li><li>Markdown headings, lists, tables, code blocks, formatted text, attached images and files.</li><li>Recognized internal note links become Leafen page references.</li></ul>
+<p>Comments, history, original authors and permissions do not come through Markdown. XML attachments receive a .txt suffix without changing their contents. Unsupported or unresolved content is listed in the report. Complex layouts, embeds and diagrams may require adjustment in Leafen.</p>
+<p>Use a current Chrome or Edge browser. ZIP64 and encrypted ZIPs are not supported. Large exports need enough browser memory.</p>
+<small>No accounts, installation, external scripts, analytics or network requests. This file contains converter code only, with no notes from the example workspace. Based on Leafen’s AGPL-3.0-only import-toolbox helpers (github.com/leafen-org/leafen); adapted for Docmost metadata and offline use. Native archive format version 10; future Leafen changes may require an update.</small></section>
+<script>// ZIP files in the browser: reading the export a person chose — entries
+// stored or deflated, without ZIP64 — and writing one of stored entries, as a
+// Leafen bundle is (docs/bundle.md).
+
+const utf8 = new TextDecoder();
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+
+function entryName(bytes, flags) {
+  if (flags & 0x800) return utf8.decode(bytes);
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    return String.fromCharCode(...bytes);
+  }
+}
+
+class ZipError extends Error {}
+
+/** The entries of a ZIP file, read on demand. */
+async function readZip(file) {
+  const tailSize = Math.min(file.size, 65_557);
+  const tail = new DataView(await file.slice(file.size - tailSize).arrayBuffer());
+  let end = -1;
+  for (let index = tail.byteLength - 22; index >= 0; index -= 1) {
+    if (tail.getUint32(index, true) === 0x06054b50) { end = index; break; }
+  }
+  if (end < 0) throw new ZipError("not-zip");
+  const count = tail.getUint16(end + 10, true);
+  const directorySize = tail.getUint32(end + 12, true);
+  const directoryOffset = tail.getUint32(end + 16, true);
+  if (count === 0xffff || directoryOffset === 0xffffffff) throw new ZipError("zip64");
+  const directory = new DataView(await file.slice(directoryOffset, directoryOffset + directorySize).arrayBuffer());
+  const entries = new Map();
+  let at = 0;
+  for (let n = 0; n < count; n += 1) {
+    if (directory.getUint32(at, true) !== 0x02014b50) throw new ZipError("bad-zip");
+    const flags = directory.getUint16(at + 8, true);
+    const method = directory.getUint16(at + 10, true);
+    const compressed = directory.getUint32(at + 20, true);
+    const size = directory.getUint32(at + 24, true);
+    const nameLength = directory.getUint16(at + 28, true);
+    const extraLength = directory.getUint16(at + 30, true);
+    const commentLength = directory.getUint16(at + 32, true);
+    const local = directory.getUint32(at + 42, true);
+    const name = entryName(new Uint8Array(directory.buffer, directory.byteOffset + at + 46, nameLength), flags)
+      .replaceAll("\\", "/");
+    at += 46 + nameLength + extraLength + commentLength;
+    if (!name.endsWith("/")) entries.set(name, { method, compressed, size, local, flags });
+  }
+  async function bytes(name) {
+    const entry = entries.get(name);
+    if (!entry) throw new ZipError(`missing:${name}`);
+    if (entry.flags & 1) throw new ZipError("encrypted");
+    const header = new DataView(await file.slice(entry.local, entry.local + 30).arrayBuffer());
+    if (header.getUint32(0, true) !== 0x04034b50) throw new ZipError("bad-zip");
+    const start = entry.local + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+    const data = file.slice(start, start + entry.compressed);
+    if (entry.method === 0) return new Uint8Array(await data.arrayBuffer());
+    if (entry.method !== 8) throw new ZipError("method");
+    const inflated = data.stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(inflated).arrayBuffer());
+  }
+  return {
+    names: [...entries.keys()],
+    has: (name) => entries.has(name),
+    size: (name) => entries.get(name)?.size ?? 0,
+    bytes,
+    text: async (name) => utf8.decode(await bytes(name)),
+  };
+}
+
+const crcTable = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+async function crc32(blob) {
+  let crc = 0xffffffff;
+  const reader = blob.stream().getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    for (let index = 0; index < value.length; index += 1) crc = crcTable[(crc ^ value[index]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** A ZIP of stored entries, in the order given; each entry's data is a Blob. */
+async function storedZip(entries) {
+  const encoder = new TextEncoder();
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = encoder.encode(entry.name);
+    const size = entry.data.size;
+    if (size >= 0xffffffff || offset >= 0xffffffff) throw new ZipError("too-large");
+    const crc = await crc32(entry.data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x800, true);
+    local.setUint16(8, 0, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, size, true);
+    local.setUint32(22, size, true);
+    local.setUint16(26, name.length, true);
+    parts.push(local.buffer, name, entry.data);
+    const record = new DataView(new ArrayBuffer(46));
+    record.setUint32(0, 0x02014b50, true);
+    record.setUint16(4, 20, true);
+    record.setUint16(6, 20, true);
+    record.setUint16(8, 0x800, true);
+    record.setUint16(10, 0, true);
+    record.setUint32(16, crc, true);
+    record.setUint32(20, size, true);
+    record.setUint32(24, size, true);
+    record.setUint16(28, name.length, true);
+    record.setUint32(42, offset, true);
+    central.push(record.buffer, name);
+    offset += 30 + name.length + size;
+  }
+  const centralSize = central.reduce((total, part) => total + (part.byteLength ?? part.length), 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type: "application/zip" });
+}
+
+// A Leafen workspace bundle (docs/bundle.md): pages and blocks with their
+// text as runs, files with their bytes, the descriptor and what the tool
+// couldn't carry, in a ZIP of stored entries.
+
+
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+  0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+  0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** SHA-256 over bytes that come in pieces. */
+class Sha256 {
+  h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  block = new Uint8Array(64);
+  filled = 0;
+  length = 0;
+  w = new Uint32Array(64);
+
+  update(bytes) {
+    this.length += bytes.length;
+    let at = 0;
+    while (at < bytes.length) {
+      const take = Math.min(64 - this.filled, bytes.length - at);
+      this.block.set(bytes.subarray(at, at + take), this.filled);
+      this.filled += take;
+      at += take;
+      if (this.filled === 64) { this.compress(); this.filled = 0; }
+    }
+  }
+
+  compress() {
+    const { w, h, block } = this;
+    for (let i = 0; i < 16; i += 1) w[i] = (block[i * 4] << 24) | (block[i * 4 + 1] << 16) | (block[i * 4 + 2] << 8) | block[i * 4 + 3];
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, k] = h;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const t1 = (k + S1 + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+      k = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+  }
+
+  hex() {
+    const bits = this.length * 8;
+    this.update(new Uint8Array([0x80]));
+    while (this.filled !== 56) this.update(new Uint8Array([0]));
+    const tail = new Uint8Array(8);
+    const high = Math.floor(bits / 2 ** 32);
+    tail.set([high >>> 24, high >>> 16, high >>> 8, high, bits >>> 24, bits >>> 16, bits >>> 8, bits].map((value) => value & 0xff));
+    this.update(tail);
+    return [...this.h].map((word) => word.toString(16).padStart(8, "0")).join("");
+  }
+}
+
+async function sha256(blob) {
+  const hash = new Sha256();
+  const reader = blob.stream().getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    hash.update(value);
+  }
+  return hash.hex();
+}
+
+// What a file's name says it is, for the files people keep in other tools.
+const FILE_TYPES = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", heic: "image/heic",
+  tif: "image/tiff", tiff: "image/tiff", pdf: "application/pdf", txt: "text/plain", md: "text/markdown", csv: "text/csv",
+  json: "application/json", canvas: "application/json", zip: "application/zip", doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", hwp: "application/x-hwp", hwpx: "application/hwp+zip",
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg",
+};
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
+// Types and names Leafen doesn't keep, as a browser could run them (its file
+// policy); a bundle carrying one is refused, so a tool leaves such files out.
+const ACTIVE_TYPES = new Set(["application/ecmascript", "application/javascript", "application/xhtml+xml", "application/xml", "image/svg+xml",
+  "text/css", "text/ecmascript", "text/html", "text/javascript", "text/xml"]);
+const ACTIVE_EXTENSIONS = new Set(["cjs", "css", "hta", "htm", "html", "js", "mht", "mhtml", "mjs", "shtml", "svg", "svgz", "xht", "xhtml",
+  "xml", "xsl", "xslt"]);
+const extensionOf = (name) => /\.([^./]+)$/u.exec(name)?.[1]?.toLowerCase() ?? "";
+
+/** The type of a file by its name, as Leafen keeps it. */
+function fileType(name) {
+  return FILE_TYPES[extensionOf(name)] ?? "application/octet-stream";
+}
+
+/** Whether a file shows as a picture in Leafen. */
+function isPicture(name, contentType = fileType(name)) {
+  return IMAGE_TYPES.has(contentType);
+}
+
+// A code block's language is one of the names Leafen's code block offers
+// (Notion's); the migration leaves out a code block with any other.
+const CODE_LANGUAGES = new Set(["abap", "arduino", "bash", "basic", "c", "clojure", "coffeescript", "c++", "c#", "css", "dart", "diff",
+  "docker", "elixir", "elm", "erlang", "flow", "fortran", "f#", "gherkin", "glsl", "go", "graphql", "groovy", "haskell", "html", "java",
+  "javascript", "json", "julia", "kotlin", "latex", "less", "lisp", "livescript", "lua", "makefile", "markdown", "markup", "matlab",
+  "mermaid", "nix", "objective-c", "ocaml", "pascal", "perl", "php", "plain text", "powershell", "prolog", "protobuf", "python", "r",
+  "reason", "ruby", "rust", "sass", "scala", "scheme", "scss", "shell", "sql", "swift", "typescript", "vb.net", "verilog", "vhdl",
+  "visual basic", "webassembly", "xml", "yaml", "java/c/c++/c#"]);
+const CODE_ALIASES = { js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", tsx: "typescript",
+  py: "python", rb: "ruby", sh: "shell", zsh: "shell", console: "shell", ps1: "powershell", yml: "yaml", md: "markdown", cpp: "c++",
+  cxx: "c++", hpp: "c++", h: "c", cs: "c#", csharp: "c#", fs: "f#", fsharp: "f#", kt: "kotlin", rs: "rust", golang: "go",
+  objc: "objective-c", objectivec: "objective-c", tex: "latex", vb: "visual basic", dockerfile: "docker", make: "makefile",
+  proto: "protobuf", htm: "html", svg: "xml", wasm: "webassembly", hs: "haskell", ex: "elixir", exs: "elixir", erl: "erlang",
+  clj: "clojure", pl: "perl", ml: "ocaml", jl: "julia", gql: "graphql", patch: "diff", text: "plain text", txt: "plain text",
+  plain: "plain text", plaintext: "plain text" };
+
+/** The Leafen name of a code language another tool names; plain text when Leafen has none. */
+function codeLanguage(name) {
+  const key = String(name ?? "").trim().toLowerCase();
+  if (CODE_LANGUAGES.has(key)) return key;
+  return CODE_ALIASES[key] ?? "plain text";
+}
+
+const COUNT_KEYS = ["blockTrashTombstones", "blocks", "comments", "customEmojis", "dataSources", "databaseContainers", "databaseRows",
+  "databases", "dbProperties", "dbTemplates", "dbViews", "pages", "rowBlockTrashTombstones", "rowPageBlocks", "teamspaces", "ygoDocuments"];
+
+/** A bundle being written: pages, blocks, databases and files, then `build`. */
+function createBundle({ sourceId, sourceName }) {
+  const lines = [];
+  const files = new Map();
+  const pagePositions = new Map();
+  const blockPositions = new Map();
+  const rowPositions = new Map();
+  const counted = Object.fromEntries(COUNT_KEYS.map((key) => [key, 0]));
+  const next = (map, key) => {
+    const position = map.get(key) ?? 0;
+    map.set(key, position + 1);
+    return position;
+  };
+  const place = (map, key) => `p${String(next(map, key)).padStart(10, "0")}`;
+  const add = (kind, value, count) => {
+    lines.push({ kind, value });
+    counted[count] += 1;
+  };
+  return {
+    page({ id, parentId = "", title, icon = "", iconType = "none", createdAt, updatedAt }) {
+      add("page", { id, parentId, title, icon, iconType, ...(createdAt ? {createdAt} : {}), ...(updatedAt ? {updatedAt} : {}), kind: "page", position: next(pagePositions, parentId) + 1 }, "pages");
+    },
+    /** A block of a page, after the blocks already there under the same parent. */
+    block({ id, pageId, parentId = null, type, content = {}, text }) {
+      const value = { id, pageId, parentId, position: place(blockPositions, `${pageId}\u0000${parentId ?? ""}`), type, content };
+      if (text && text.length) value.text = text;
+      add("block", value, "blocks");
+      return id;
+    },
+    /**
+     * A full-page database (docs/bundle.md "Databases"): its page, the block
+     * that shows it there, its table with these columns (one `title`) and a
+     * table view. `properties` are `{ id, name, type, config }`.
+     */
+    database({ id, parentId = "", title, dataSourceId, viewId, viewName = "", properties }) {
+      add("page", { id, parentId, title, kind: "database", position: next(pagePositions, parentId) + 1 }, "pages");
+      counted.databases += 1;
+      const blockId = `${id}-table`;
+      add("block", { id: blockId, pageId: id, parentId: null, position: place(blockPositions, `${id}\u0000`), type: "inline_database",
+        content: { dataSourceId, viewId } }, "blocks");
+      add("dataSource", { id: dataSourceId, pageId: id, title, icon: "", iconType: "none" }, "dataSources");
+      for (const [index, property] of properties.entries()) {
+        add("property", { id: property.id, dataSourceId, pageId: id, name: property.name, type: property.type, config: property.config ?? {},
+          position: `p${String(index).padStart(10, "0")}`, deletedAt: null }, "dbProperties");
+      }
+      add("view", { id: viewId, dataSourceId, pageId: id, name: viewName, type: "table", config: {}, containerId: null, position: "a00000000" },
+        "dbViews");
+      add("databaseContainer", { id: blockId, blockId, kind: "source", pageId: id, parentBlockId: null, position: "p0000000000",
+        sourceContainerId: null, dataSourceIds: [dataSourceId], viewIds: [viewId] }, "databaseContainers");
+    },
+    /**
+     * A database inside a page where its block stands, as an inline
+     * database: the block, its table with these columns (one `title`) and
+     * its views (`{ id, name, type, config }`, the first the one the block
+     * shows). Its rows go to `row` with the page as `databaseId`.
+     */
+    inlineDatabase({ id, pageId, parentId = null, title = "", dataSourceId, properties, views }) {
+      const position = place(blockPositions, `${pageId}\u0000${parentId ?? ""}`);
+      counted.databases += 1;
+      add("block", { id, pageId, parentId, position, type: "inline_database", content: { dataSourceId, viewId: views[0].id } }, "blocks");
+      add("dataSource", { id: dataSourceId, pageId, title, icon: "", iconType: "none" }, "dataSources");
+      for (const [index, property] of properties.entries()) {
+        add("property", { id: property.id, dataSourceId, pageId, name: property.name, type: property.type, config: property.config ?? {},
+          position: `p${String(index).padStart(10, "0")}`, deletedAt: null }, "dbProperties");
+      }
+      for (const [index, view] of views.entries()) {
+        add("view", { id: view.id, dataSourceId, pageId, name: view.name ?? "", type: view.type, config: view.config ?? {}, containerId: null,
+          position: `a${String(index).padStart(8, "0")}` }, "dbViews");
+      }
+      add("databaseContainer", { id, blockId: id, kind: "source", pageId, parentBlockId: parentId, position, sourceContainerId: null,
+        dataSourceIds: [dataSourceId], viewIds: views.map((view) => view.id) }, "databaseContainers");
+      return id;
+    },
+    /** A row of a database's table: its values by property id, `{type, value}` as Leafen's database API takes them. */
+    row({ id, databaseId, dataSourceId, values }) {
+      add("row", { id, dataSourceId, pageId: databaseId, position: place(rowPositions, dataSourceId), values, icon: "", iconType: "none",
+        cover: "", coverPosition: 0, font: "", fullWidth: false, smallText: false, inlineCommentsDisplay: "", tableOfContentsDisplay: "",
+        archivedAt: null, trashedAt: null, trashRootId: null, subitemParentId: null }, "databaseRows");
+      return id;
+    },
+    /**
+     * A block of a row's page: the row, its database's page, "" at the top,
+     * and when it was made and changed (milliseconds) — from the tool, so the
+     * next bundle gives the same.
+     */
+    rowBlock({ id, rowId, databaseId, parentId = "", type, content = {}, text, createdAt = 1, updatedAt = createdAt }) {
+      const value = { id, pageId: databaseId, rowId, parentId: parentId ?? "", position: place(blockPositions, `${rowId}\u0000${parentId ?? ""}`),
+        type, content, createdAt, updatedAt: Math.max(updatedAt, createdAt) };
+      if (text && text.length) value.text = text;
+      add("rowPageBlock", value, "rowPageBlocks");
+      return id;
+    },
+    /**
+     * A comment on a page (docs/bundle.md "Comments"): `parentId` the comment
+     * a reply answers ("" opens a discussion), `author` who wrote it in the
+     * tool, `createdAt` an ISO time.
+     */
+    comment({ id, pageId, parentId = "", text, author = "", createdAt = "", resolved = false }) {
+      add("comment", { id, pageId, targetKind: "page", targetId: pageId, blockId: "", parentId, body: { rich: [{ text }] }, resolved,
+        createdAt, editedAt: "", author }, "comments");
+      return id;
+    },
+    /**
+     * A file the bundle carries, once per id (15 letters, digits, "_" or "-"):
+     * its block content, or null for a file Leafen doesn't keep (count it).
+     */
+    async file({ id, name, contentType = fileType(name), data }) {
+      if (!/^[A-Za-z0-9_-]{15}$/u.test(id)) throw new Error(`file id ${id} isn't 15 letters, digits, _ or -`);
+      contentType = contentType.split(";")[0].trim().toLowerCase() || "application/octet-stream";
+      if (ACTIVE_TYPES.has(contentType) || contentType.endsWith("+xml") || ACTIVE_EXTENSIONS.has(extensionOf(name)) || data.size === 0) return null;
+      let file = files.get(id);
+      if (!file) {
+        file = { id, name, contentType, data, bytes: data.size, sha256: await sha256(data) };
+        files.set(id, file);
+      }
+      return { fileId: `leafen-archive://files/${id}`, name: file.name, size: file.bytes, contentType: file.contentType, sha256: file.sha256 };
+    },
+    counts: () => ({ pages: counted.pages, blocks: counted.blocks, rows: counted.databaseRows, files: files.size }),
+    async build({ rootIds, losses = [] }) {
+      const encoder = new TextEncoder();
+      const entities = new Blob([lines.map((line) => `${JSON.stringify(line)}\n`).join("")]);
+      let offset = 0;
+      const index = [];
+      for (const file of files.values()) {
+        index.push(`${JSON.stringify({ id: file.id, offset, name: file.name, contentType: file.contentType, scope: "uploads", bytes: file.bytes, sha256: file.sha256 })}\n`);
+        offset += file.bytes;
+      }
+      const fileIndex = new Blob(index);
+      const fileData = new Blob([...files.values()].map((file) => file.data));
+      const stream = async (path, blob, records) => ({ path, records, bytes: blob.size, sha256: await sha256(blob) });
+      const counts = { ...counted };
+      const descriptor = {
+        format: "leafen.archive", formatVersion: 10, generatedAt: new Date().toISOString(),
+        scope: { kind: "workspace", rootIds }, source: { workspaceId: sourceId, workspaceName: sourceName }, counts,
+        files: { included: true, count: files.size, bytes: offset, strippedReferences: 0 },
+        streams: {
+          entities: await stream("leafen/entities.ndjson", entities, lines.length),
+          fileIndex: await stream("leafen/files.ndjson", fileIndex, files.size),
+          fileData: await stream("leafen/files.bin", fileData, 0),
+        },
+        losses,
+      };
+      return storedZip([
+        { name: "leafen/entities.ndjson", data: entities },
+        { name: "leafen/files.ndjson", data: fileIndex },
+        { name: "leafen/files.bin", data: fileData },
+        { name: "leafen/archive.json", data: new Blob([encoder.encode(JSON.stringify(descriptor))]) },
+      ]);
+    },
+  };
+}
+
+// A line of Markdown as Leafen's runs: what every Markdown tool reads alike
+// — code, bold, italics, strikes, web links and addresses, and a backslash
+// before any ASCII punctuation mark as that mark, as CommonMark reads it
+// (Leafen's own Markdown export escapes a line's "-", "1.", "---", "```",
+// "<aside>" or ">" that way where it would start another block) — and,
+// through `patterns` and `handle`, what a tool reads its own way: its links
+// between notes, embeds, highlights, references and tags.
+
+const COMMON = [
+  ["code", /^`([^`]+)`/u], ["image", /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/u], ["link", /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/u],
+  ["autolink", /^<(https?:\/\/[^>]+)>/u], ["url", /^https?:\/\/[^\s<>)\]]+/u], ["bold", /^(\*\*|__)(?=\S)([\s\S]+?\S)\1/u],
+  ["strike", /^~~(?=\S)([\s\S]+?\S)~~/u], ["italic", /^([*_])(?=\S)([\s\S]+?\S)\1/u], ["escape", /^\\([!"#$%&'()*+,\-.\/:;<=>?@[\\\]^_`{|}~])/u],
+];
+
+/**
+ * The runs of a line. A tool's `patterns` ([name, regexp at the start]) are
+ * tried before the common ones; `handle(name, found, marks, at)` takes what
+ * they match — and a link to something that isn't a web address, and a
+ * picture — with `at.add(text, marks)` and `at.walk(text, marks)`, and
+ * answers true when it did. An underscore inside a word stays the word's.
+ */
+function markdownRuns(source, { patterns = [], handle = () => false } = {}) {
+  const runs = [];
+  const add = (insert, attributes) => {
+    if (!insert) return;
+    const last = runs.at(-1);
+    if (last && JSON.stringify(last.attributes ?? {}) === JSON.stringify(attributes ?? {})) last.insert += insert;
+    else runs.push(attributes && Object.keys(attributes).length ? { insert, attributes } : { insert });
+  };
+  const all = [...patterns, ...COMMON];
+  const walk = (text, marks) => {
+    let at = 0;
+    let plain = "";
+    const flush = () => { add(plain, marks); plain = ""; };
+    while (at < text.length) {
+      const rest = text.slice(at);
+      let matched = null;
+      const inWord = rest[0] === "_" && /[\p{L}\p{N}]/u.test(text[at - 1] ?? "");
+      if (!inWord && !/^[\p{L}\p{N}]/u.test(rest[0]) || rest.startsWith("http")) {
+        for (const [name, pattern] of all) {
+          const found = pattern.exec(rest);
+          if (found) { matched = [name, found]; break; }
+        }
+      }
+      if (!matched) { plain += rest[0]; at += 1; continue; }
+      const [name, found] = matched;
+      flush();
+      if (!handle(name, found, marks, { add, walk })) {
+        switch (name) {
+          case "code": add(found[1], { ...marks, code: true }); break;
+          case "image": add(found[1] || found[2], marks); break;
+          case "link":
+            if (/^(https?|mailto):/iu.test(found[2])) walk(found[1], { ...marks, link: found[2] });
+            else walk(found[1], marks);
+            break;
+          case "autolink": add(found[1], { ...marks, link: found[1] }); break;
+          case "url": add(found[0], { ...marks, link: found[0] }); break;
+          case "bold": walk(found[2], { ...marks, bold: true }); break;
+          case "strike": walk(found[1], { ...marks, strikethrough: true }); break;
+          case "italic": walk(found[2], { ...marks, italic: true }); break;
+          case "escape": add(found[1], marks); break;
+          default: add(found[0], marks);
+        }
+      }
+      at += found[0].length;
+    }
+    flush();
+  };
+  walk(source, {});
+  if (runs.length) {
+    runs[0].insert = runs[0].insert.replace(/^\s+/u, "");
+    runs[runs.length - 1].insert = runs[runs.length - 1].insert.replace(/\s+$/u, "");
+  }
+  return runs.filter((run) => run.insert.length > 0);
+}
+
+// A folder of Markdown notes as a Leafen bundle — an Obsidian vault, or what
+// Bear, Joplin, Craft or Roam export:
+// the folder as one top page, its folders as pages and its notes as pages
+// under them, each note's Markdown as blocks — headings, lists and tasks,
+// quotes, callouts, code, math, tables, rules, pictures and files — with its
+// text's formatting, [[links]], aliases and links to other notes as page
+// mentions, highlights as a yellow background, front matter as a table at
+// the top; and what has no place counted as the bundle's losses. A tool's own
+// syntax is made Markdown first (`rewrite`). Ids come from the paths and
+// blocks' content, so the folder's next state carries the same migration on.
+
+
+const CALLOUTS = {
+  note: ["📝", "blue_background"], abstract: ["📋", "blue_background"], summary: ["📋", "blue_background"], info: ["ℹ️", "blue_background"],
+  todo: ["☑️", "blue_background"], tip: ["💡", "green_background"], hint: ["💡", "green_background"], important: ["💡", "green_background"],
+  success: ["✅", "green_background"], check: ["✅", "green_background"], done: ["✅", "green_background"], question: ["❓", "yellow_background"],
+  help: ["❓", "yellow_background"], faq: ["❓", "yellow_background"], warning: ["⚠️", "orange_background"], caution: ["⚠️", "orange_background"],
+  attention: ["⚠️", "orange_background"], failure: ["❌", "red_background"], fail: ["❌", "red_background"], missing: ["❌", "red_background"],
+  danger: ["⛔", "red_background"], error: ["⛔", "red_background"], bug: ["🐞", "red_background"], example: ["📎", "purple_background"],
+  quote: ["💬", "gray_background"], cite: ["💬", "gray_background"],
+};
+const QUERY_LANGUAGES = new Set(["dataview", "dataviewjs", "tasks", "query"]);
+
+const extension = (path) => (/\.([^./]+)$/u.exec(path)?.[1] ?? "").toLowerCase();
+const basename = (path) => path.split("/").pop() ?? path;
+const stem = (path) => basename(path).replace(/\.[^.]+$/u, "");
+// A file kept under an opaque ID (Joplin's _resources/<32 hex>.pdf) takes the
+// name its link or picture gives it, "spec" becoming "spec.pdf"; any other
+// keeps its own.
+const fileName = (path, given) => {
+  const label = (given ?? "").trim();
+  if (!label || /[\\/]/u.test(label) || !/^[0-9a-f]{32}$/iu.test(stem(path))) return basename(path);
+  return extension(path) && extension(label) !== extension(path) ? `${label}.${extension(path)}` : label;
+};
+const folderOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+
+function stableId(text) {
+  let hash = 0x811c9dc5;
+  for (const char of text) {
+    hash ^= char.codePointAt(0);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+const key15 = (text) => `${stableId(text)}${stableId(`${text}\u0000`)}`.slice(0, 15);
+
+/** A small YAML front matter: keys with a value, a [list] or "- item" lines. */
+function frontMatter(text) {
+  const values = [];
+  let current = null;
+  for (const line of text.split("\n")) {
+    const item = /^\s*-\s+(.*)$/u.exec(line);
+    if (item && current) {
+      current.value.push(item[1].replace(/^["']|["']$/gu, ""));
+      continue;
+    }
+    const pair = /^([^:#\s][^:]*):\s*(.*)$/u.exec(line);
+    if (!pair) continue;
+    const raw = pair[2].trim();
+    const list = /^\[(.*)\]$/u.exec(raw);
+    current = { key: pair[1].trim(), value: list ? list[1].split(",").map((part) => part.trim().replace(/^["']|["']$/gu, "")).filter(Boolean)
+      : raw ? [raw.replace(/^["']|["']$/gu, "")] : [] };
+    values.push(current);
+  }
+  return values;
+}
+
+/** Markdown's blocks: a light parser for what Obsidian notes hold. */
+function parseBlocks(lines) {
+  const blocks = [];
+  let index = 0;
+  const indentOf = (line) => (/^[ \t]*/u.exec(line)?.[0] ?? "").replace(/\t/gu, "    ").length;
+  const isBlank = (line) => line.trim() === "";
+  const listItem = /^(\s*)([-*+]|\d+[.)])\s+(?:\[([ xX/-])\]\s+)?(.*)$/u;
+  const fence = /^\s*(```+|~~~+)\s*([\w#+-]*)/u;
+  const tableRule = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/u;
+  // A numbered line whose words begin with another marker, its first number
+  // not 1 (a date, "2026. 12. 1. meeting"), goes on the words above it, as
+  // CommonMark and Leafen's page import read it: as lists numbered from 1 it
+  // would lose the date.
+  const dated = (line) => {
+    const numbered = /^\s{0,3}(\d{1,9})[.)]\s+(.*)$/u.exec(line);
+    return numbered !== null && Number(numbered[1]) !== 1 && listItem.test(numbered[2]);
+  };
+  const startsBlock = (line) => /^\s{0,3}(#{1,6}\s|>|```|~~~|\$\$|---\s*$|\*\*\*\s*$|___\s*$)/u.test(line) || listItem.test(line) && !dated(line);
+  while (index < lines.length) {
+    const line = lines[index];
+    if (isBlank(line)) { index += 1; continue; }
+    const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/u.exec(line);
+    if (heading) { blocks.push({ type: "heading", level: heading[1].length, text: heading[2] }); index += 1; continue; }
+    const opened = fence.exec(line);
+    if (opened) {
+      const marker = opened[1];
+      const body = [];
+      index += 1;
+      while (index < lines.length && !lines[index].trim().startsWith(marker)) { body.push(lines[index]); index += 1; }
+      index += 1;
+      blocks.push({ type: "code", lang: opened[2].toLowerCase(), text: body.join("\n") });
+      continue;
+    }
+    if (/^\s*\$\$/u.test(line)) {
+      const body = [line.replace(/^\s*\$\$/u, "")];
+      let closed = /\$\$\s*$/u.test(body[0]) && body[0].trim() !== "";
+      if (closed) body[0] = body[0].replace(/\$\$\s*$/u, "");
+      index += 1;
+      while (!closed && index < lines.length) {
+        if (/\$\$\s*$/u.test(lines[index])) { body.push(lines[index].replace(/\$\$\s*$/u, "")); closed = true; } else body.push(lines[index]);
+        index += 1;
+      }
+      blocks.push({ type: "math", text: body.join("\n").trim() });
+      continue;
+    }
+    if (/^\s{0,3}(---|\*\*\*|___)\s*$/u.test(line)) { blocks.push({ type: "hr" }); index += 1; continue; }
+    if (/^\s{0,3}>/u.test(line)) {
+      const inner = [];
+      for (let fenced = false; index < lines.length; index += 1) {
+        const current = lines[index];
+        if (/^\s{0,3}>/u.test(current)) {
+          const text = current.replace(/^\s{0,3}>\s?/u, "");
+          if (fence.test(text)) fenced = !fenced;
+          inner.push(text);
+          continue;
+        }
+        // A line of words right under the quote's words goes on them, as
+        // CommonMark's lazy line does and as Obsidian shows it ("> a", then
+        // "b", then the "> " closing it, the way Notion's and Leafen's exports
+        // write a quote's line breaks); code, a table or another block don't.
+        const last = inner[inner.length - 1] ?? "";
+        if (fenced || isBlank(current) || isBlank(last) || startsBlock(current) || startsBlock(last) || /^\s*\|/u.test(last)) break;
+        inner.push(current);
+      }
+      const callout = /^\[!([\w-]+)\]([+-]?)\s*(.*)$/u.exec(inner[0] ?? "");
+      if (callout) blocks.push({ type: "callout", kind: callout[1].toLowerCase(), fold: callout[2], title: callout[3], children: parseBlocks(inner.slice(1)) });
+      else blocks.push({ type: "quote", children: parseBlocks(inner) });
+      continue;
+    }
+    const item = listItem.exec(line);
+    if (item) {
+      const items = [];
+      const base = indentOf(line);
+      while (index < lines.length) {
+        const current = listItem.exec(lines[index]);
+        if (!current || indentOf(lines[index]) !== base) break;
+        const sub = [];
+        const words = [current[4]];
+        index += 1;
+        // A line of words right under the item's words goes on them, as
+        // CommonMark's lazy line does (Notion's and Leafen's exports write a
+        // list item's line breaks that way); a block's start, a table or a
+        // picture's line doesn't.
+        while (index < lines.length && words[0].trim() !== "" && !startsBlock(words[0]) && !isBlank(lines[index]) && indentOf(lines[index]) <= base
+          && !startsBlock(lines[index]) && !(lines[index].includes("|") && tableRule.test(lines[index + 1] ?? ""))
+          && !/^\s*!\[/u.test(lines[index])) {
+          words.push(lines[index].trimStart());
+          index += 1;
+        }
+        while (index < lines.length && (isBlank(lines[index]) ? index + 1 < lines.length && indentOf(lines[index + 1]) > base && !isBlank(lines[index + 1])
+          : indentOf(lines[index]) > base)) {
+          sub.push(lines[index]);
+          index += 1;
+        }
+        const shift = Math.min(...sub.filter((part) => !isBlank(part)).map(indentOf), Infinity);
+        const children = parseBlocks(sub.map((part) => part.replace(/\t/gu, "    ").slice(Number.isFinite(shift) ? shift : 0)));
+        // An item whose words begin with another marker holds a list of its
+        // own, as CommonMark reads it and Leafen's and Notion's imports do:
+        // "2026. 12. 1. meeting" is three lists, one in another, "meeting"
+        // the last one's item.
+        const holds = current[3] === undefined && listItem.test(words[0]);
+        items.push({ ordered: /\d/u.test(current[2]), task: current[3] !== undefined, checked: current[3] !== undefined && current[3] !== " ",
+          text: holds ? "" : words.join("\n"), children: holds ? [...parseBlocks(words), ...children] : children });
+        while (index < lines.length && isBlank(lines[index]) && listItem.test(lines[index + 1] ?? "") && indentOf(lines[index + 1]) === base) index += 1;
+      }
+      blocks.push({ type: "list", items });
+      continue;
+    }
+    if (line.includes("|") && tableRule.test(lines[index + 1] ?? "")) {
+      const cells = (row) => row.trim().replace(/^\|/u, "").replace(/\|$/u, "").split(/(?<!\\)\|/u).map((cell) => cell.trim().replaceAll("\\|", "|"));
+      const rows = [cells(line)];
+      index += 2;
+      while (index < lines.length && lines[index].includes("|") && !isBlank(lines[index])) { rows.push(cells(lines[index])); index += 1; }
+      blocks.push({ type: "table", rows });
+      continue;
+    }
+    if (/^\s*!\[\[[^\]]+\]\]\s*$/u.test(line) || /^\s*!\[[^\]]*\]\([^)]+\)\s*$/u.test(line)) {
+      blocks.push({ type: "embed", text: line.trim() });
+      index += 1;
+      continue;
+    }
+    const paragraph = [];
+    while (index < lines.length && !isBlank(lines[index]) && (paragraph.length === 0 || !startsBlock(lines[index]))) {
+      paragraph.push(lines[index]);
+      index += 1;
+    }
+    blocks.push({ type: "paragraph", text: paragraph.join("\n") });
+  }
+  return blocks;
+}
+
+/**
+ * A folder, `{ name, files: [{ path, size, read() }] }`, as a bundle named by
+ * `sourceId`; `rewrite(text, path, lose)` makes a note's text Markdown first,
+ * counting with `lose(what, why)` what it can't carry.
+ */
+async function notesBundle(vault, { labels, sourceId, rewrite = (text) => text, progress = () => undefined }) {
+  const files = vault.files.filter((file) => !/(^|\/)\.(obsidian|trash|git)(\/|$)/u.test(file.path) && !basename(file.path).startsWith("."));
+  const notes = files.filter((file) => extension(file.path) === "md" && !file.path.endsWith(".excalidraw.md"));
+  const others = files.filter((file) => !notes.includes(file));
+  const losses = new Map();
+  const lose = (what, why, count = 1) => {
+    const loss = losses.get(what) ?? { what, why, count: 0 };
+    loss.count += count;
+    losses.set(what, loss);
+  };
+  const bundle = createBundle({ sourceId, sourceName: vault.name });
+  bundle.page({ id: "vault", title: vault.name });
+
+  // Folders as pages, under the vault's page.
+  const folderIds = new Map([["", "vault"]]);
+  const folderPage = (folder) => {
+    if (folderIds.has(folder)) return folderIds.get(folder);
+    const parent = folderPage(folderOf(folder));
+    const id = `dir-${key15(folder)}`;
+    bundle.page({ id, parentId: parent, title: basename(folder) });
+    folderIds.set(folder, id);
+    return id;
+  };
+  // A folder becomes a page once a note or a file no note shows needs it.
+  for (const note of [...notes].sort((a, b) => a.path.localeCompare(b.path))) folderPage(folderOf(note.path));
+
+  // Notes by name and alias for [[links]], the nearest when two share a name.
+  const noteIds = new Map();
+  const byName = new Map();
+  const texts = new Map();
+  for (const note of notes) {
+    noteIds.set(note.path, `note-${key15(note.path)}`);
+    const name = stem(note.path).toLowerCase();
+    byName.set(name, [...(byName.get(name) ?? []), note.path]);
+  }
+  let read = 0;
+  for (const note of notes) {
+    texts.set(note.path, rewrite(new TextDecoder().decode(await note.read()).replace(/\r\n?/gu, "\n"), note.path, lose));
+    read += 1;
+    progress(read, notes.length);
+    const matter = /^---\n([\s\S]*?)\n---(\n|$)/u.exec(texts.get(note.path));
+    for (const entry of matter ? frontMatter(matter[1]) : []) {
+      if (entry.key.toLowerCase() !== "aliases" && entry.key.toLowerCase() !== "alias") continue;
+      for (const alias of entry.value) byName.set(alias.toLowerCase(), [...(byName.get(alias.toLowerCase()) ?? []), note.path]);
+    }
+  }
+  for (const [, paths] of byName) if (new Set(paths).size > 1) lose(labels.lossSameName, labels.lossSameNameWhy);
+  const filesByName = new Map();
+  for (const file of others) {
+    const name = basename(file.path).toLowerCase();
+    filesByName.set(name, [...(filesByName.get(name) ?? []), file]);
+  }
+  const nearest = (paths, from) => [...paths].sort((a, b) => (folderOf(a) === folderOf(from) ? -1 : 0) - (folderOf(b) === folderOf(from) ? -1 : 0)
+    || a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
+  const resolveNote = (target, from) => {
+    const clean = target.replace(/\.md$/iu, "").trim();
+    const direct = notes.find((note) => note.path.replace(/\.md$/iu, "").toLowerCase() === clean.toLowerCase());
+    if (direct) return direct.path;
+    const paths = byName.get(basename(clean).toLowerCase());
+    return paths ? nearest(paths, from) : null;
+  };
+  const resolveFile = (target, from) => {
+    const clean = decodeURIComponent(target).replace(/^\.\//u, "");
+    const relative = folderOf(from) ? `${folderOf(from)}/${clean}` : clean;
+    const exact = others.find((file) => file.path === clean || file.path === relative);
+    if (exact) return exact;
+    const found = filesByName.get(basename(clean).toLowerCase());
+    return found ? found.sort((a, b) => a.path.split("/").length - b.path.split("/").length)[0] : null;
+  };
+
+  const usedFiles = new Set();
+  // A file Leafen doesn't keep (an SVG, an empty file) is counted, not moved.
+  const fileContent = async (file, label) => {
+    usedFiles.add(file.path);
+    const content = await bundle.file({ id: key15(`file:${file.path}`), name: fileName(file.path, label), data: new Blob([await file.read()]) });
+    if (!content) lose(labels.lossKept, labels.lossKeptWhy);
+    return content;
+  };
+
+  for (const note of notes) {
+    const id = noteIds.get(note.path);
+    bundle.page({ id, parentId: folderPage(folderOf(note.path)), title: stem(note.path) });
+    await new NoteConverter({ bundle, id, path: note.path, labels, lose, resolveNote, resolveFile, noteIds, fileContent })
+      .convert(texts.get(note.path));
+  }
+  // Files no note shows stay in their folder's page; Canvas and Excalidraw
+  // drawings among them, as files.
+  for (const file of others) {
+    if (usedFiles.has(file.path)) continue;
+    if (extension(file.path) === "canvas") lose(labels.lossCanvas, labels.lossCanvasWhy);
+    if (file.path.endsWith(".excalidraw.md") || extension(file.path) === "excalidraw") lose(labels.lossExcalidraw, labels.lossExcalidrawWhy);
+    const parent = folderPage(folderOf(file.path));
+    const content = await fileContent(file);
+    if (content) bundle.block({ id: `${parent}-f-${key15(file.path)}`, pageId: parent, parentId: null, type: isPicture(file.path) ? "image" : "file", content });
+  }
+  const blob = await bundle.build({ rootIds: ["vault"], losses: [...losses.values()] });
+  return { blob, sourceId, name: vault.name, counts: bundle.counts(), losses: [...losses.values()] };
+}
+
+class NoteConverter {
+  constructor(options) {
+    Object.assign(this, options);
+    this.seen = new Map();
+  }
+
+  idFor(type, content, text) {
+    const key = `${type}\u0000${(text ?? []).map((run) => run.insert).join("")}\u0000${JSON.stringify(content)}`;
+    const count = this.seen.get(key) ?? 0;
+    this.seen.set(key, count + 1);
+    return `${this.id}-${key15(key)}-${count}`;
+  }
+
+  block(parentId, type, content, text) {
+    return this.bundle.block({ id: this.idFor(type, content, text), pageId: this.id, parentId, type, content, text });
+  }
+
+  async convert(text) {
+    const matter = /^---\n([\s\S]*?)\n---(\n|$)/u.exec(text);
+    let body = text;
+    if (matter) {
+      body = text.slice(matter[0].length);
+      const entries = frontMatter(matter[1]);
+      if (entries.length) {
+        const table = this.block(null, "table", { tableWidth: 2, hasColumnHeader: false, hasRowHeader: true });
+        for (const entry of entries) this.block(table, "table_row", { cells: [[{ text: entry.key }], [{ text: entry.value.join(", ") }]] });
+        this.lose(this.labels.lossFrontMatter, this.labels.lossFrontMatterWhy);
+      }
+    }
+    // A note that opens with its own name as a heading: the page's title says it.
+    const lead = /^\s*#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(?:\n|$)/u.exec(body);
+    if (lead && lead[1].trim() === stem(this.path)) body = body.slice(lead[0].length);
+    if (/%%[\s\S]*?%%/u.test(body)) {
+      this.lose(this.labels.lossComment, this.labels.lossCommentWhy);
+      body = body.replace(/%%[\s\S]*?%%/gu, "");
+    }
+    await this.blocks(parseBlocks(body.split("\n")), null);
+  }
+
+  async blocks(list, parentId) {
+    for (const block of list) await this.one(block, parentId);
+  }
+
+  async one(block, parentId) {
+    switch (block.type) {
+      case "heading": {
+        const { runs, embeds } = this.runs(block.text);
+        this.block(parentId, `heading_${Math.min(block.level, 4)}`, {}, runs);
+        return this.embeds(embeds, parentId);
+      }
+      case "paragraph": {
+        const { runs, embeds } = this.runs(block.text);
+        if (runs.length) this.block(parentId, "paragraph", {}, runs);
+        return this.embeds(embeds, parentId);
+      }
+      case "embed": {
+        // A note embedded on its own line stays as a mention of the note.
+        const { runs, embeds } = this.runs(block.text);
+        if (runs.length) this.block(parentId, "paragraph", {}, runs);
+        return this.embeds(embeds, parentId);
+      }
+      case "code": {
+        if (QUERY_LANGUAGES.has(block.lang)) this.lose(this.labels.lossQuery, this.labels.lossQueryWhy);
+        this.block(parentId, "code", { language: codeLanguage(block.lang) }, block.text ? [{ insert: block.text }] : []);
+        return undefined;
+      }
+      case "math": this.block(parentId, "equation", { expression: block.text }); return undefined;
+      case "hr": this.block(parentId, "divider", {}); return undefined;
+      case "quote": {
+        const [first, ...rest] = block.children;
+        const { runs, embeds } = first?.type === "paragraph" ? this.runs(first.text) : { runs: [], embeds: [] };
+        const id = this.block(parentId, "quote", {}, runs);
+        await this.embeds(embeds, id);
+        return this.blocks(first?.type === "paragraph" ? rest : block.children, id);
+      }
+      case "callout": {
+        const [icon, color] = CALLOUTS[block.kind] ?? ["📌", "gray_background"];
+        if (block.fold) this.lose(this.labels.lossFold, this.labels.lossFoldWhy);
+        // The callout's line is its title as written, its own marks and no
+        // more: Notion's Markdown import keeps that line's words as they are
+        // (it reads "> [!warning] …" as a quote), so nothing turns it bold.
+        const title = block.title || block.kind[0].toUpperCase() + block.kind.slice(1);
+        const { runs } = this.runs(title);
+        const id = this.block(parentId, "callout", { icon, iconType: "emoji", color }, runs);
+        return this.blocks(block.children, id);
+      }
+      case "list":
+        for (const item of block.items) {
+          const { runs, embeds } = this.runs(item.text);
+          const id = item.task ? this.block(parentId, "to_do", { checked: item.checked }, runs)
+            : this.block(parentId, item.ordered ? "numbered_list_item" : "bulleted_list_item", {}, runs);
+          await this.embeds(embeds, id);
+          await this.blocks(item.children, id);
+        }
+        return undefined;
+      case "table": {
+        const width = Math.max(...block.rows.map((row) => row.length));
+        const id = this.block(parentId, "table", { tableWidth: width, hasColumnHeader: true, hasRowHeader: false });
+        for (const row of block.rows) {
+          const cells = row.map((cell) => this.runs(cell).runs.map((run) => {
+            const { mention, pageId, ...marks } = run.attributes ?? {};
+            return { text: run.insert, ...marks };
+          }));
+          while (cells.length < width) cells.push([]);
+          this.block(id, "table_row", { cells });
+        }
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  async embeds(embeds, parentId) {
+    for (const embed of embeds) {
+      if (embed.file) {
+        const content = await this.fileContent(embed.file, embed.label);
+        if (content) this.block(parentId, isPicture(embed.file.path) ? "image" : "file", content);
+      } else if (embed.url) {
+        this.block(parentId, "bookmark", { url: embed.url });
+      }
+    }
+  }
+
+  /** A line's runs, each with its formatting, and the pictures and files it embeds. */
+  runs(source) {
+    const embeds = [];
+    const link = (target, label, marks, at) => {
+      const [noteName, anchor] = target.split("#");
+      if (anchor !== undefined) this.lose(this.labels.lossAnchor, this.labels.lossAnchorWhy);
+      const path = noteName.trim() ? this.resolveNote(noteName, this.path) : this.path;
+      if (path) at.add(label || noteName.trim() || stem(path), { ...marks, mention: "page", pageId: this.noteIds.get(path) });
+      else {
+        at.add(label || target, marks);
+        this.lose(this.labels.lossBrokenLink, this.labels.lossBrokenLinkWhy);
+      }
+    };
+    const embed = (target, marks, at) => {
+      const [name, anchor] = target.split("|")[0].split("#");
+      const file = this.resolveFile(name, this.path);
+      if (file && extension(file.path) !== "md") { embeds.push({ file }); return; }
+      const note = this.resolveNote(name, this.path);
+      if (note) {
+        this.lose(this.labels.lossNoteEmbed, this.labels.lossNoteEmbedWhy);
+        if (anchor !== undefined) this.lose(this.labels.lossAnchor, this.labels.lossAnchorWhy);
+        at.add(stem(note), { ...marks, mention: "page", pageId: this.noteIds.get(note) });
+        return;
+      }
+      at.add(`![[${target}]]`, marks);
+      this.lose(this.labels.lossBrokenLink, this.labels.lossBrokenLinkWhy);
+    };
+    const runs = markdownRuns(source, {
+      patterns: [
+        ["math", /^\$([^$\s][^$]*?)\$/u], ["wikiEmbed", /^!\[\[([^\]]+)\]\]/u], ["wiki", /^\[\[([^\]]+)\]\]/u],
+        ["highlight", /^==(?=\S)([\s\S]+?\S)==/u], ["footnote", /^\[\^[^\]]+\]/u], ["blockId", /^\s\^[\w-]+$/u],
+      ],
+      handle: (name, found, marks, at) => {
+        switch (name) {
+          case "math": at.add(found[1], { ...marks, equation: found[1] }); return true;
+          case "wikiEmbed": embed(found[1], marks, at); return true;
+          case "wiki": { const [target, label] = found[1].split("|"); link(target, label, marks, at); return true; }
+          case "highlight": at.walk(found[1], { ...marks, color: "yellow_background" }); return true;
+          case "footnote": at.add(found[0], marks); this.lose(this.labels.lossFootnote, this.labels.lossFootnoteWhy); return true;
+          case "blockId": this.lose(this.labels.lossBlockId, this.labels.lossBlockIdWhy); return true;
+          case "image": {
+            if (/^https?:/iu.test(found[2])) embeds.push({ url: found[2] });
+            else {
+              const file = this.resolveFile(found[2], this.path);
+              if (file) embeds.push({ file, label: found[1] });
+              else { at.add(found[1] || found[2], marks); this.lose(this.labels.lossBrokenLink, this.labels.lossBrokenLinkWhy); }
+            }
+            return true;
+          }
+          case "link": {
+            if (/^(https?|mailto):/iu.test(found[2])) return false;
+            if (/\.md(#.*)?$/iu.test(decodeURIComponent(found[2]))) link(decodeURIComponent(found[2]).replace(/\.md(?=#|$)/iu, ""), found[1], marks, at);
+            else {
+              const file = this.resolveFile(found[2].split("#")[0], this.path);
+              if (file) embeds.push({ file, label: found[1] });
+              at.walk(found[1], marks);
+            }
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+    if (/(^|\s)#[\p{L}\p{N}_/-]+/u.test(source)) this.lose(this.labels.lossTags, this.labels.lossTagsWhy);
+    return { runs, embeds };
+  }
+}
+
+
+async function convertDocmost(source, {folderIcons=true, progress=()=>{}}={}) {
+ const zip=await readZip(source);
+ const metaName=zip.names.find(n=>n==='docmost-metadata.json') || zip.names.find(n=>n.endsWith('/docmost-metadata.json'));
+ if(!metaName)throw Error('This ZIP has no docmost-metadata.json. Export a Docmost space as Markdown with attachments.');
+ const prefix=metaName.slice(0,-'docmost-metadata.json'.length);
+ const metadata=JSON.parse(await zip.text(metaName));
+ if(!metadata.pages||typeof metadata.pages!=='object')throw Error('Unsupported Docmost metadata.');
+ const clean=s=>{try{return decodeURIComponent(s)}catch{return s}};
+ const canon=s=>{const out=[];for(const p of clean(s).replaceAll('\\','/').split('/')){if(!p||p==='.')continue;if(p==='..')out.pop();else out.push(p)}return out.join('/')};
+ const dirname=s=>s.includes('/')?s.slice(0,s.lastIndexOf('/')):'';
+ const basename=s=>s.split('/').pop();
+ const stem=s=>basename(s).replace(/\.md$/i,'');
+ const pages=new Map(Object.entries(metadata.pages).map(([p,m])=>[canon(p),{...m,parentPath:m.parentPath?canon(m.parentPath):null}]));
+ const entries=new Map();
+ for(const name of zip.names){if(!name.startsWith(prefix)||name===metaName)continue;const p=canon(name.slice(prefix.length));if(entries.has(p))throw Error('Duplicate normalized ZIP path.');entries.set(p,{path:p,read:()=>zip.bytes(name),text:()=>zip.text(name)})}
+ const notes=[...entries.keys()].filter(p=>p.endsWith('.md'));
+ if(notes.length!==pages.size||notes.some(p=>!pages.has(p)))throw Error('Markdown files do not match the metadata page list.');
+ const rootName=(source.name||'Docmost').replace(/\.zip$/i,'').replace(/-space-export(?:\s*\(\d+\))?$/i,'').trim()||'Docmost Notes';
+ const key15=s=>{let a=2166136261,b=5381;for(const ch of s){a=Math.imul(a^ch.codePointAt(0),16777619)>>>0;b=(Math.imul(b,33)^ch.codePointAt(0))>>>0}return (a.toString(16).padStart(8,'0')+b.toString(16).padStart(8,'0')).slice(0,15)};
+ const sourceId='docmost-'+key15([...pages.values()].map(m=>m.pageId).sort().join('|'));
+ const bundle=createBundle({sourceId,sourceName:rootName});
+ bundle.page({id:'docmost-root',title:rootName,icon:folderIcons?'📁':'',iconType:folderIcons?'emoji':'none'});
+ const noteIds=new Map([...pages].map(([p,m])=>[p,m.pageId]));
+ const bySlug=new Map([...pages].map(([p,m])=>[m.slugId,p]));
+ const assets=[...entries.values()].filter(e=>!e.path.endsWith('.md'));
+ const resolveNote=(target,from)=>{const t=clean(target).split('#')[0];const slug=t.split('/').pop()?.split('-').pop();if(bySlug.has(slug))return bySlug.get(slug);for(const p of [dirname(from)+'/'+t,t])for(const candidate of [canon(p),canon(p)+'.md'])if(noteIds.has(candidate))return candidate;return null};
+ const unresolved=[];
+ const resolveFile=(target,from)=>{const t=clean(target).split('#')[0];for(const p of [dirname(from)+'/'+t,t]){const e=entries.get(canon(p));if(e&&!e.path.endsWith('.md'))return e}const suffix=t.match(/files\/[^/]+\/[^/]+$/)?.[0];const matches=suffix?assets.filter(a=>a.path.endsWith(suffix)):[];if(matches.length===1)return matches[0];unresolved.push({from,target});return null};
+ const lossMap=new Map();
+ const lose=(what,why,count=1)=>{const k=what||'Formatting';const l=lossMap.get(k)||{what:k,why:why||'Preserved as text where possible.',count:0};l.count+=count;lossMap.set(k,l)};
+ const labels=new Proxy({lossTags:'Hashtags retained as text',lossTagsWhy:'No structured tag property is created.',lossBrokenLink:'Unresolved note or image link',lossBrokenLinkWhy:'The target could not be found in this export.',lossAnchor:'Heading anchor',lossAnchorWhy:'Linked to its page rather than a specific heading.'},{get:(o,k)=>o[k]||String(k).replace(/^loss/,'').replace(/([A-Z])/g,' $1').trim()});
+ const used=new Set(),renamed=[];
+ const fileContent=async(e)=>{used.add(e.path);let name=basename(e.path);if(/\.xml$/i.test(name)){renamed.push(e.path);name+='.txt'}const content=await bundle.file({id:key15(e.path),name,data:new Blob([await e.read()])});if(!content)lose('Attachment not included','An empty or unsupported file was not included.');return content};
+ const children=new Map();for(const [p,m] of pages){if(m.parentPath&&!pages.has(m.parentPath))throw Error('Missing parent page in metadata.');const k=m.parentPath||'';children.set(k,[...(children.get(k)||[]),p])}
+ const ordered=[],visiting=new Set();
+ function walk(parent){for(const p of (children.get(parent)||[]).sort((a,b)=>(String(pages.get(a).position)<String(pages.get(b).position)?-1:1))){if(visiting.has(p))throw Error('Circular page hierarchy.');visiting.add(p);ordered.push(p);walk(p)}}walk('');
+ if(ordered.length!==notes.length)throw Error('Unreachable pages in metadata hierarchy.');
+ let done=0;
+ for(const p of ordered){const m=pages.get(p);const isParent=children.has(p);bundle.page({id:m.pageId,parentId:m.parentPath?noteIds.get(m.parentPath):'docmost-root',title:stem(p),icon:folderIcons&&isParent?'📁':'',iconType:folderIcons&&isParent?'emoji':'none',createdAt:m.createdAt,updatedAt:m.updatedAt});let text=(await entries.get(p).text()).replace(/\r\n?/g,'\n');text=text.replace(/\]\((https?:\/\/[^\s)]+)\)/g,(whole,url)=>{const resolved=resolveNote(url,p);return resolved?`](${encodeURI('/'+resolved)})`:whole});await new NoteConverter({bundle,id:m.pageId,path:p,labels,lose,resolveNote,resolveFile,noteIds,fileContent}).convert(text);progress(++done,notes.length);if(done%5===0)await new Promise(r=>setTimeout(r,0))}
+ const unused=assets.filter(e=>!used.has(e.path));if(unused.length){bundle.page({id:'docmost-extra-files',parentId:'docmost-root',title:'Additional attachments'});for(const e of unused){const content=await fileContent(e);if(content)bundle.block({id:'asset-'+key15(e.path),pageId:'docmost-extra-files',type:isPicture(e.path)?'image':'file',content})}}
+ if(renamed.length)lose('XML filename changed','XML attachments are preserved with .txt appended to their filename.',renamed.length);
+ const losses=[...lossMap.values()];
+ const blob=await bundle.build({rootIds:['docmost-root'],losses});
+ // Validate stream hashes, file bytes, graph references and metadata hierarchy locally.
+ const archive=await readZip(blob),descriptor=JSON.parse(await archive.text('leafen/archive.json'));
+ for(const s of Object.values(descriptor.streams)){const bytes=await archive.bytes(s.path);if(bytes.length!==s.bytes||await sha256(new Blob([bytes]))!==s.sha256)throw Error('Archive checksum validation failed.')}
+ const entities=(await archive.text('leafen/entities.ndjson')).trim().split('\n').map(JSON.parse);
+ const pageMap=new Map(entities.filter(e=>e.kind==='page').map(e=>[e.value.id,e.value]));
+ const blockMap=new Map(entities.filter(e=>e.kind==='block').map(e=>[e.value.id,e.value]));
+ for(const [p,m] of pages){const actual=pageMap.get(m.pageId);if(!actual||actual.parentId!==(m.parentPath?noteIds.get(m.parentPath):'docmost-root'))throw Error('Page hierarchy validation failed.')}
+ const fileRows=(await archive.text('leafen/files.ndjson')).trim().split('\n').filter(Boolean).map(JSON.parse),data=await archive.bytes('leafen/files.bin');
+ const ids=new Set(fileRows.map(f=>f.id));if(ids.size!==fileRows.length)throw Error('Duplicate attachment IDs.');
+ for(const f of fileRows)if(await sha256(new Blob([data.slice(f.offset,f.offset+f.bytes)]))!==f.sha256)throw Error('Attachment checksum validation failed.');
+ for(const b of blockMap.values()){if(!pageMap.has(b.pageId)||b.parentId&&!blockMap.has(b.parentId))throw Error('Invalid block parent.');const fid=b.content?.fileId;if(fid?.startsWith('leafen-archive://files/')&&!ids.has(fid.split('/').pop()))throw Error('Missing bundled attachment.');for(const run of b.text||[])if(run.attributes?.mention==='page'&&!pageMap.has(run.attributes.pageId))throw Error('Missing internal note link.')}
+ return {blob,name:rootName.replace(/[^\p{L}\p{N}_. -]/gu,'_')+'_Leafen_Import.zip',report:{notes:notes.length,attachments:fileRows.length,pages:pageMap.size,blocks:blockMap.size,folderIcons,unresolvedAttachmentLinks:unresolved.length,losses,verified:'Stream and attachment checksums, page hierarchy and block references. Import appearance requires checking in Leafen.'}};
+}
+
+const input=document.querySelector('#zip'),go=document.querySelector('#convert'),status=document.querySelector('#status'),result=document.querySelector('#result');
+let downloadUrl;
+go.addEventListener('click',async()=>{
+ if(!input.files[0]){status.textContent='Choose your Docmost export ZIP first.';return}
+ go.disabled=true;result.hidden=true;status.textContent='Reading your ZIP locally…';
+ try{
+  const r=await convertDocmost(input.files[0],{folderIcons:document.querySelector('#icons').checked,progress:(n,total)=>status.textContent=`Converting note ${n} of ${total}…`});
+  if(downloadUrl)URL.revokeObjectURL(downloadUrl);downloadUrl=URL.createObjectURL(r.blob);
+  const link=document.querySelector('#download');link.href=downloadUrl;link.download=r.name;
+  document.querySelector('#report').textContent=JSON.stringify(r.report,null,2);
+  result.hidden=false;status.textContent=`Ready: ${r.report.notes} notes and ${r.report.attachments} attachments. Checks passed.`;
+ }catch(e){status.textContent='Conversion stopped: '+e.message}finally{go.disabled=false}
+});
+</script></html>
+<!--
+Leafen import-toolbox helpers. Copyright Leafen contributors.
+Source: https://github.com/leafen-org/leafen
+This combined converter is distributed under AGPL-3.0-only.
+Modified to support Docmost metadata hierarchy, offline browser operation, validation and folder icons.
+Complete corresponding JavaScript source is embedded unminified above; no external packages or build step is required to run this HTML.
+                    GNU AFFERO GENERAL PUBLIC LICENSE
+                       Version 3, 19 November 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+                            Preamble
+
+  The GNU Affero General Public License is a free, copyleft license for
+software and other kinds of works, specifically designed to ensure
+cooperation with the community in the case of network server software.
+
+  The licenses for most software and other practical works are designed
+to take away your freedom to share and change the works.  By contrast,
+our General Public Licenses are intended to guarantee your freedom to
+share and change all versions of a program—to make sure it remains free
+software for all its users.
+
+  When we speak of free software, we are referring to freedom, not
+price.  Our General Public Licenses are designed to make sure that you
+have the freedom to distribute copies of free software (and charge for
+them if you wish), that you receive source code or can get it if you
+want it, that you can change the software or use pieces of it in new
+free programs, and that you know you can do these things.
+
+  Developers that use our General Public Licenses protect your rights
+with two steps: (1) assert copyright on the software, and (2) offer
+you this License which gives you legal permission to copy, distribute
+and/or modify the software.
+
+  A secondary benefit of defending all users' freedom is that
+improvements made in alternate versions of the program, if they
+receive widespread use, become available for other developers to
+incorporate.  Many developers of free software are heartened and
+encouraged by the resulting cooperation.  However, in the case of
+software used on network servers, this result may fail to come about.
+The GNU General Public License permits making a modified version and
+letting the public access it on a server without ever releasing its
+source code to the public.
+
+  The GNU Affero General Public License is designed specifically to
+ensure that, in such cases, the modified source code becomes available
+to the community.  It requires the operator of a network server to
+provide the source code of the modified version running there to the
+users of that server.  Therefore, public use of a modified version, on
+a publicly accessible server, gives the public access to the source
+code of the modified version.
+
+  An older license, called the Affero General Public License and
+published by Affero, was designed to accomplish similar goals.  This is
+a different license, not a version of the Affero GPL, but Affero has
+released a new version of the Affero GPL which permits relicensing under
+this license.
+
+  The precise terms and conditions for copying, distribution and
+modification follow.
+
+                       TERMS AND CONDITIONS
+
+  0. Definitions.
+
+  "This License" refers to version 3 of the GNU Affero General Public License.
+
+  "Copyright" also means copyright-like laws that apply to other kinds of
+works, such as semiconductor masks.
+
+  "The Program" refers to any copyrightable work licensed under this
+License.  Each licensee is addressed as "you".  "Licensees" and
+"recipients" may be individuals or organizations.
+
+  To "modify" a work means to copy from or adapt all or part of the work
+in a fashion requiring copyright permission, other than the making of an
+exact copy.  The resulting work is called a "modified version" of the
+earlier work or a work "based on" the earlier work.
+
+  A "covered work" means either the unmodified Program or a work based
+on the Program.
+
+  To "propagate" a work means to do anything with it that, without
+permission, would make you directly or secondarily liable for
+infringement under applicable copyright law, except executing it on a
+computer or modifying a private copy.  Propagation includes copying,
+distribution (with or without modification), making available to the
+public, and in some countries other activities as well.
+
+  To "convey" a work means any kind of propagation that enables other
+parties to make or receive copies.  Mere interaction with a user through
+a computer network, with no transfer of a copy, is not conveying.
+
+  An interactive user interface displays "Appropriate Legal Notices"
+to the extent that it includes a convenient and prominently visible
+feature that (1) displays an appropriate copyright notice, and (2)
+tells the user that there is no warranty for the work (except to the
+extent that warranties are provided), that licensees may convey the
+work under this License, and how to view a copy of this License.  If
+the interface presents a list of user commands or options, such as a
+menu, a prominent item in the list meets this criterion.
+
+  1. Source Code.
+
+  The "source code" for a work means the preferred form of the work
+for making modifications to it.  "Object code" means any non-source
+form of a work.
+
+  A "Standard Interface" means an interface that either is an official
+standard defined by a recognized standards body, or, in the case of
+interfaces specified for a particular programming language, one that
+is widely used among developers working in that language.
+
+  The "System Libraries" of an executable work include anything, other
+than the work as a whole, that (a) is included in the normal form of
+packaging a Major Component, but which is not part of that Major
+Component, and (b) serves only to enable use of the work with that
+Major Component, or to implement a Standard Interface for which an
+implementation is available to the public in source code form.  A
+"Major Component", in this context, means a major essential component
+(kernel, window system, and so on) of the specific operating system
+(if any) on which the executable work runs, or a compiler used to
+produce the work, or an object code interpreter used to run it.
+
+  The "Corresponding Source" for a work in object code form means all
+the source code needed to generate, install, and (for an executable
+work) run the object code and to modify the work, including scripts to
+control those activities.  However, it does not include the work's
+System Libraries, or general-purpose tools or generally available free
+programs which are used unmodified in performing those activities but
+which are not part of the work.  For example, Corresponding Source
+includes interface definition files associated with source files for
+the work, and the source code for shared libraries and dynamically
+linked subprograms that the work is specifically designed to require,
+such as by intimate data communication or control flow between those
+subprograms and other parts of the work.
+
+  The Corresponding Source need not include anything that users
+can regenerate automatically from other parts of the Corresponding
+Source.
+
+  The Corresponding Source for a work in source code form is that
+same work.
+
+  2. Basic Permissions.
+
+  All rights granted under this License are granted for the term of
+copyright on the Program, and are irrevocable provided the stated
+conditions are met.  This License explicitly affirms your unlimited
+permission to run the unmodified Program.  The output from running a
+covered work is covered by this License only if the output, given its
+content, constitutes a covered work.  This License acknowledges your
+rights of fair use or other equivalent, as provided by copyright law.
+
+  You may make, run and propagate covered works that you do not
+convey, without conditions so long as your license otherwise remains
+in force.  You may convey covered works to others for the sole purpose
+of having them make modifications exclusively for you, or provide you
+with facilities for running those works, provided that you comply with
+the terms of this License in conveying all material for which you do
+not control copyright.  Those thus making or running the covered works
+for you must do so exclusively on your behalf, under your direction
+and control, on terms that prohibit them from making any copies of
+your copyrighted material outside their relationship with you.
+
+  Conveying under any other circumstances is permitted solely under
+the conditions stated below.  Sublicensing is not allowed; section 10
+makes it unnecessary.
+
+  3. Protecting Users' Legal Rights From Anti-Circumvention Law.
+
+  No covered work shall be deemed part of an effective technological
+measure under any applicable law fulfilling obligations under article
+11 of the WIPO copyright treaty adopted on 20 December 1996, or
+similar laws prohibiting or restricting circumvention of such
+measures.
+
+  When you convey a covered work, you waive any legal power to forbid
+circumvention of technological measures to the extent such circumvention
+is effected by exercising rights under this License with respect to
+the covered work, and you disclaim any intention to limit operation or
+modification of the work as a means of enforcing, against the work's
+users, your or third parties' legal rights to forbid circumvention of
+technological measures.
+
+  4. Conveying Verbatim Copies.
+
+  You may convey verbatim copies of the Program's source code as you
+receive it, in any medium, provided that you conspicuously and
+appropriately publish on each copy an appropriate copyright notice;
+keep intact all notices stating that this License and any
+non-permissive terms added in accord with section 7 apply to the code;
+keep intact all notices of the absence of any warranty; and give all
+recipients a copy of this License along with the Program.
+
+  You may charge any price or no price for each copy that you convey,
+and you may offer support or warranty protection for a fee.
+
+  5. Conveying Modified Source Versions.
+
+  You may convey a work based on the Program, or the modifications to
+produce it from the Program, in the form of source code under the
+terms of section 4, provided that you also meet all of these conditions:
+
+    a) The work must carry prominent notices stating that you modified
+    it, and giving a relevant date.
+
+    b) The work must carry prominent notices stating that it is
+    released under this License and any conditions added under section
+    7.  This requirement modifies the requirement in section 4 to
+    "keep intact all notices".
+
+    c) You must license the entire work, as a whole, under this
+    License to anyone who comes into possession of a copy.  This
+    License will therefore apply, along with any applicable section 7
+    additional terms, to the whole of the work, and all its parts,
+    regardless of how they are packaged.  This License gives no
+    permission to license the work in any other way, but it does not
+    invalidate such permission if you have separately received it.
+
+    d) If the work has interactive user interfaces, each must display
+    Appropriate Legal Notices; however, if the Program has interactive
+    interfaces that do not display Appropriate Legal Notices, your
+    work need not make them do so.
+
+  A compilation of a covered work with other separate and independent
+works, which are not by their nature extensions of the covered work,
+and which are not combined with it such as to form a larger program,
+in or on a volume of a storage or distribution medium, is called an
+"aggregate" if the compilation and its resulting copyright are not
+used to limit the access or legal rights of the compilation's users
+beyond what the individual works permit.  Inclusion of a covered work
+in an aggregate does not cause this License to apply to the other
+parts of the aggregate.
+
+  6. Conveying Non-Source Forms.
+
+  You may convey a covered work in object code form under the terms
+of sections 4 and 5, provided that you also convey the
+machine-readable Corresponding Source under the terms of this License,
+in one of these ways:
+
+    a) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by the
+    Corresponding Source fixed on a durable physical medium
+    customarily used for software interchange.
+
+    b) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by a
+    written offer, valid for at least three years and valid for as
+    long as you offer spare parts or customer support for that product
+    model, to give anyone who possesses the object code either (1) a
+    copy of the Corresponding Source for all the software in the
+    product that is covered by this License, on a durable physical
+    medium customarily used for software interchange, for a price no
+    more than your reasonable cost of physically performing this
+    conveying of source, or (2) access to copy the
+    Corresponding Source from a network server at no charge.
+
+    c) Convey individual copies of the object code with a copy of the
+    written offer to provide the Corresponding Source.  This
+    alternative is allowed only occasionally and noncommercially, and
+    only if you received the object code with such an offer, in accord
+    with subsection 6b.
+
+    d) Convey the object code by offering access from a designated
+    place (gratis or for a charge), and offer equivalent access to the
+    Corresponding Source in the same way through the same place at no
+    further charge.  You need not require recipients to copy the
+    Corresponding Source along with the object code.  If the place to
+    copy the object code is a network server, the Corresponding Source
+    may be on a different server (operated by you or a third party)
+    that supports equivalent copying facilities, provided you maintain
+    clear directions next to the object code saying where to find the
+    Corresponding Source.  Regardless of what server hosts the
+    Corresponding Source, you remain obligated to ensure that it is
+    available for as long as needed to satisfy these requirements.
+
+    e) Convey the object code using peer-to-peer transmission, provided
+    you inform other peers where the object code and Corresponding
+    Source of the work are being offered to the general public at no
+    charge under subsection 6d.
+
+  A separable portion of the object code, whose source code is excluded
+from the Corresponding Source as a System Library, need not be
+included in conveying the object code work.
+
+  A "User Product" is either (1) a "consumer product", which means any
+tangible personal property which is normally used for personal, family,
+or household purposes, or (2) anything designed or sold for incorporation
+into a dwelling.  In determining whether a product is a consumer product,
+doubtful cases shall be resolved in favor of coverage.  For a particular
+product received by a particular user, "normally used" refers to a
+typical or common use of that class of product, regardless of the status
+of the particular user or of the way in which the particular user
+actually uses, or expects or is expected to use, the product.  A product
+is a consumer product regardless of whether the product has substantial
+commercial, industrial or non-consumer uses, unless such uses represent
+the only significant mode of use of the product.
+
+  "Installation Information" for a User Product means any methods,
+procedures, authorization keys, or other information required to install
+and execute modified versions of a covered work in that User Product from
+a modified version of its Corresponding Source.  The information must
+suffice to ensure that the continued functioning of the modified object
+code is in no case prevented or interfered with solely because
+modification has been made.
+
+  If you convey an object code work under this section in, or with, or
+specifically for use in, a User Product, and the conveying occurs as
+part of a transaction in which the right of possession and use of the
+User Product is transferred to the recipient in perpetuity or for a
+fixed term (regardless of how the transaction is characterized), the
+Corresponding Source conveyed under this section must be accompanied
+by the Installation Information.  But this requirement does not apply
+if neither you nor any third party retains the ability to install
+modified object code on the User Product (for example, the work has
+been installed in ROM).
+
+  The requirement to provide Installation Information does not include a
+requirement to continue to provide support service, warranty, or updates
+for a work that has been modified or installed by the recipient, or for
+the User Product in which it has been modified or installed.  Access to a
+network may be denied when the modification itself materially and
+adversely affects the operation of the network or violates the rules and
+protocols for communication across the network.
+
+  Corresponding Source conveyed, and Installation Information provided,
+in accord with this section must be in a format that is publicly
+documented (and with an implementation available to the public in
+source code form), and must require no special password or key for
+unpacking, reading or copying.
+
+  7. Additional Terms.
+
+  "Additional permissions" are terms that supplement the terms of this
+License by making exceptions from one or more of its conditions.
+Additional permissions that are applicable to the entire Program shall
+be treated as though they were included in this License, to the extent
+that they are valid under applicable law.  If additional permissions
+apply only to part of the Program, that part may be used separately
+under those permissions, but the entire Program remains governed by
+this License without regard to the additional permissions.
+
+  When you convey a copy of a covered work, you may at your option
+remove any additional permissions from that copy, or from any part of
+it.  (Additional permissions may be written to require their own
+removal in certain cases when you modify the work.)  You may place
+additional permissions on material, added by you to a covered work,
+for which you have or can give appropriate copyright permission.
+
+  Notwithstanding any other provision of this License, for material you
+add to a covered work, you may (if authorized by the copyright holders of
+that material) supplement the terms of this License with terms:
+
+    a) Disclaiming warranty or limiting liability differently from the
+    terms of sections 15 and 16 of this License; or
+
+    b) Requiring preservation of specified reasonable legal notices or
+    author attributions in that material or in the Appropriate Legal
+    Notices displayed by works containing it; or
+
+    c) Prohibiting misrepresentation of the origin of that material, or
+    requiring that modified versions of such material be marked in
+    reasonable ways as different from the original version; or
+
+    d) Limiting the use for publicity purposes of names of licensors or
+    authors of the material; or
+
+    e) Declining to grant rights under trademark law for use of some
+    trade names, trademarks, or service marks; or
+
+    f) Requiring indemnification of licensors and authors of that
+    material by anyone who conveys the material (or modified versions of
+    it) with contractual assumptions of liability to the recipient, for
+    any liability that these contractual assumptions directly impose on
+    those licensors and authors.
+
+  All other non-permissive additional terms are considered "further
+restrictions" within the meaning of section 10.  If the Program as you
+received it, or any part of it, contains a notice stating that it is
+governed by this License along with a term that is a further
+restriction, you may remove that term.  If a license document contains
+a further restriction but permits relicensing or conveying under this
+License, you may add to a covered work material governed by the terms
+of that license document, provided that the further restriction does
+not survive such relicensing or conveying.
+
+  If you add terms to a covered work in accord with this section, you
+must place, in the relevant source files, a statement of the
+additional terms that apply to those files, or a notice indicating
+where to find the applicable terms.
+
+  Additional terms, permissive or non-permissive, may be stated in the
+form of a separately written license, or stated as exceptions;
+the above requirements apply either way.
+
+  8. Termination.
+
+  You may not propagate or modify a covered work except as expressly
+provided under this License.  Any attempt otherwise to propagate or
+modify it is void, and will automatically terminate your rights under
+this License (including any patent licenses granted under the third
+paragraph of section 11).
+
+  However, if you cease all violation of this License, then your
+license from a particular copyright holder is reinstated (a)
+provisionally, unless and until the copyright holder explicitly and
+finally terminates your license, and (b) permanently, if the copyright
+holder fails to notify you of the violation by some reasonable means
+prior to 60 days after the cessation.
+
+  Moreover, your license from a particular copyright holder is
+reinstated permanently if the copyright holder notifies you of the
+violation by some reasonable means, this is the first time you have
+received notice of violation of this License (for any work) from that
+copyright holder, and you cure the violation prior to 30 days after
+your receipt of the notice.
+
+  Termination of your rights under this section does not terminate the
+licenses of parties who have received copies or rights from you under
+this License.  If your rights have been terminated and not permanently
+reinstated, you do not qualify to receive new licenses for the same
+material under section 10.
+
+  9. Acceptance Not Required for Having Copies.
+
+  You are not required to accept this License in order to receive or
+run a copy of the Program.  Ancillary propagation of a covered work
+occurring solely as a consequence of using peer-to-peer transmission
+to receive a copy likewise does not require acceptance.  However,
+nothing other than this License grants you permission to propagate or
+modify any covered work.  These actions infringe copyright if you do
+not accept this License.  Therefore, by modifying or propagating a
+covered work, you indicate your acceptance of this License to do so.
+
+  10. Automatic Licensing of Downstream Recipients.
+
+  Each time you convey a covered work, the recipient automatically
+receives a license from the original licensors, to run, modify and
+propagate that work, subject to this License.  You are not responsible
+for enforcing compliance by third parties with this License.
+
+  An "entity transaction" is a transaction transferring control of an
+organization, or substantially all assets of one, or subdividing an
+organization, or merging organizations.  If propagation of a covered
+work results from an entity transaction, each party to that
+transaction who receives a copy of the work also receives whatever
+licenses to the work the party's predecessor in interest had or could
+give under the previous paragraph, plus a right to possession of the
+Corresponding Source of the work from the predecessor in interest, if
+the predecessor has it or can get it with reasonable efforts.
+
+  You may not impose any further restrictions on the exercise of the
+rights granted or affirmed under this License.  For example, you may
+not impose a license fee, royalty, or other charge for exercise of
+rights granted under this License, and you may not initiate litigation
+(including a cross-claim or counterclaim in a lawsuit) alleging that
+any patent claim is infringed by making, using, selling, offering for
+sale, or importing the Program or any portion of it.
+
+  11. Patents.
+
+  A "contributor" is a copyright holder who authorizes use under this
+License of the Program or a work on which the Program is based.  The
+work thus licensed is called the contributor's "contributor version".
+
+  A contributor's "essential patent claims" are all patent claims
+owned or controlled by the contributor, whether already acquired or
+hereafter acquired, that would be infringed by some manner, permitted
+by this License, of making, using, or selling its contributor version,
+but do not include claims that would be infringed only as a
+consequence of further modification of the contributor version.  For
+purposes of this definition, "control" includes the right to grant
+patent sublicenses in a manner consistent with the requirements of
+this License.
+
+  Each contributor grants you a non-exclusive, worldwide, royalty-free
+patent license under the contributor's essential patent claims, to
+make, use, sell, offer for sale, import and otherwise run, modify and
+propagate the contents of its contributor version.
+
+  In the following three paragraphs, a "patent license" is any express
+agreement or commitment, however denominated, not to enforce a patent
+(such as an express permission to practice a patent or covenant not to
+sue for patent infringement).  To "grant" such a patent license to a
+party means to make such an agreement or commitment not to enforce a
+patent against the party.
+
+  If you convey a covered work, knowingly relying on a patent license,
+and the Corresponding Source of the work is not available for anyone
+to copy, free of charge and under the terms of this License, through a
+publicly available network server or other readily accessible means,
+then you must either (1) cause the Corresponding Source to be so
+available, or (2) arrange to deprive yourself of the benefit of the
+patent license for this particular work, or (3) arrange, in a manner
+consistent with the requirements of this License, to extend the patent
+license to downstream recipients.  "Knowingly relying" means you have
+actual knowledge that, but for the patent license, your conveying the
+covered work in a country, or your recipient's use of the covered work
+in a country, would infringe one or more identifiable patents in that
+country that you have reason to believe are valid.
+
+  If, pursuant to or in connection with a single transaction or
+arrangement, you convey, or propagate by procuring conveyance of, a
+covered work, and grant a patent license to some of the parties
+receiving the covered work authorizing them to use, propagate, modify
+or convey a specific copy of the covered work, then the patent license
+you grant is automatically extended to all recipients of the covered
+work and works based on it.
+
+  A patent license is "discriminatory" if it does not include within
+the scope of its coverage, prohibits the exercise of, or is
+conditioned on the non-exercise of one or more of the rights that are
+specifically granted under this License.  You may not convey a covered
+work if you are a party to an arrangement with a third party that is
+in the business of distributing software, under which you make payment
+to the third party based on the extent of your activity of conveying
+the work, and under which the third party grants, to any of the
+parties who would receive the covered work from you, a discriminatory
+patent license (a) in connection with copies of the covered work
+conveyed by you (or copies made from those copies), or (b) primarily
+for and in connection with specific products or compilations that
+contain the covered work, unless you entered into that arrangement,
+or that patent license was granted, prior to 28 March 2007.
+
+  Nothing in this License shall be construed as excluding or limiting
+any implied license or other defenses to infringement that may
+otherwise be available to you under applicable patent law.
+
+  12. No Surrender of Others' Freedom.
+
+  If conditions are imposed on you (whether by court order, agreement or
+otherwise) that contradict the conditions of this License, they do not
+excuse you from the conditions of this License.  If you cannot convey a
+covered work so as to satisfy simultaneously your obligations under this
+License and any other pertinent obligations, then as a consequence you may
+not convey it at all.  For example, if you agree to terms that obligate you
+to collect a royalty for further conveying from those to whom you convey
+the Program, the only way you could satisfy both those terms and this
+License would be to refrain entirely from conveying the Program.
+
+  13. Remote Network Interaction; Use with the GNU General Public License.
+
+  Notwithstanding any other provision of this License, if you modify the
+Program, your modified version must prominently offer all users
+interacting with it remotely through a computer network (if your version
+supports such interaction) an opportunity to receive the Corresponding
+Source of your version by providing access to the Corresponding Source
+from a network server at no charge, through some standard or customary
+means of facilitating copying of software.  This Corresponding Source
+shall include the Corresponding Source for any work covered by version 3
+of the GNU General Public License that is incorporated pursuant to the
+following paragraph.
+
+  Notwithstanding any other provision of this License, you have
+permission to link or combine any covered work with a work licensed
+under version 3 of the GNU General Public License into a single
+combined work, and to convey the resulting work.  The terms of this
+License will continue to apply to the part which is the covered work,
+but the work with which it is combined will remain governed by version
+3 of the GNU General Public License.
+
+  14. Revised Versions of this License.
+
+  The Free Software Foundation may publish revised and/or new versions of
+the GNU Affero General Public License from time to time.  Such new versions
+will be similar in spirit to the present version, but may differ in detail to
+address new problems or concerns.
+
+  Each version is given a distinguishing version number.  If the
+Program specifies that a certain numbered version of the GNU Affero General
+Public License "or any later version" applies to it, you have the
+option of following the terms and conditions either of that numbered
+version or of any later version published by the Free Software
+Foundation.  If the Program does not specify a version number of the
+GNU Affero General Public License, you may choose any version ever published
+by the Free Software Foundation.
+
+  If the Program specifies that a proxy can decide which future
+versions of the GNU Affero General Public License can be used, that proxy's
+public statement of acceptance of a version permanently authorizes you
+to choose that version for the Program.
+
+  Later license versions may give you additional or different
+permissions.  However, no additional obligations are imposed on any
+author or copyright holder as a result of your choosing to follow a
+later version.
+
+  15. Disclaimer of Warranty.
+
+  THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY
+APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT
+HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY
+OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM
+IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF
+ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
+
+  16. Limitation of Liability.
+
+  IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
+WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS
+THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
+GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
+USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF
+DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD
+PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS),
+EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGES.
+
+  17. Interpretation of Sections 15 and 16.
+
+  If the disclaimer of warranty and limitation of liability provided
+above cannot be given local legal effect according to their terms,
+reviewing courts shall apply local law that most closely approximates
+an absolute waiver of all civil liability in connection with the
+Program, unless a warranty or assumption of liability accompanies a
+copy of the Program in return for a fee.
+
+                     END OF TERMS AND CONDITIONS
+
+            How to Apply These Terms to Your New Programs
+
+  If you develop a new program, and you want it to be of the greatest
+possible use to the public, the best way to achieve this is to make it
+free software which everyone can redistribute and change under these terms.
+
+  To do so, attach the following notices to the program.  It is safest
+to attach them to the start of each source file to most effectively
+state the exclusion of warranty; and each file should have at least
+the "copyright" line and a pointer to where the full notice is found.
+
+    <one line to give the program's name and a brief idea of what it does.>
+    Copyright (C) <year>  <name of author>
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Affero General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Affero General Public License for more details.
+
+    You should have received a copy of the GNU Affero General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+Also add information on how to contact you by electronic and paper mail.
+
+  If your software can interact with users remotely through a computer
+network, you should also make sure that it provides a way for users to
+get its source.  For example, if your program is a web application, its
+interface could display a "Source" link that leads users to an archive
+of the code.  There are many ways you could offer source, and different
+solutions will be better for different programs; see section 13 for the
+specific requirements.
+
+  You should also get your employer (if you work as a programmer) or school,
+if any, to sign a "copyright disclaimer" for the program, if necessary.
+For more information on this, and how to apply and follow the GNU AGPL, see
+<https://www.gnu.org/licenses/>.
+
+-->
