@@ -16,6 +16,8 @@ This converter reads Docmost’s metadata and builds explicit Leafen pages and p
 
 > This is a Docmost-to-Leafen migration tool. It does not create a Notion export, and it is not a general converter for arbitrary Markdown ZIPs.
 
+<img width="863" height="1014" alt="Documost to Leafen GUI" src="https://github.com/user-attachments/assets/5fbd8201-4363-48cd-b318-b14a623e444c" />
+
 ## What it does
 
 - Creates one Leafen page for each exported Docmost note.
